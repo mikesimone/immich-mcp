@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import functools
 import json
 import logging
 import re
@@ -14,7 +15,7 @@ from .config import Config
 from .immich import Immich, ImmichError
 from .ingest import IngestError, Media, check_media, fetch_url, from_base64
 from .ledger import Ledger, upload_id_for
-from .policy import Denied, Policy
+from .policy import AlbumReadApprovalRequired, Denied, Policy
 
 audit_log = logging.getLogger("immich_mcp.audit")
 PAGE_MAX = 100
@@ -26,6 +27,16 @@ class ToolFailure(Exception):
     def __init__(self, kind: str, message: str):
         super().__init__(f"[{kind}] {message}")
         self.kind, self.message = kind, message
+
+
+def requires_write(fn):
+    """Reject non-read operations before their network, ledger, or filesystem work."""
+    @functools.wraps(fn)
+    async def guarded(self, *args, **kwargs):
+        if self.cfg.read_only:
+            raise ToolFailure("permission", "operation disabled by READ_ONLY")
+        return await fn(self, *args, **kwargs)
+    return guarded
 
 
 def audit(action: str, **fields):
@@ -68,13 +79,15 @@ def _page(page: int, page_size: int) -> tuple[int, int]:
 
 
 class Service:
-    def __init__(self, cfg: Config, immich: Immich, ledger: Ledger):
+    def __init__(self, cfg: Config, immich: Immich, ledger: Ledger | None):
         self.cfg, self.immich, self.ledger = cfg, immich, ledger
         self.policy = Policy(cfg, immich)
 
     async def _wrap(self, coro):
         try:
             return await coro
+        except AlbumReadApprovalRequired as e:
+            raise ToolFailure("permission", str(e))
         except Denied as e:
             raise ToolFailure("not_found", f"not found or not visible to this connector: {e}")
         except ImmichError as e:
@@ -92,31 +105,118 @@ class Service:
             "visible_album_count": len(await self.policy.visible_albums()),
             "limits": {"max_upload_bytes": self.cfg.max_upload_bytes, "max_base64_bytes": self.cfg.max_base64_bytes,
                        "max_page_size": PAGE_MAX},
-            "upload_sources": ["data_base64", "url (public https only)", "file (ChatGPT file param)"],
-            "delete_behavior": "moves to Immich trash (restorable 30 days); never permanent",
-            "share_links_enabled": bool(self.cfg.share_links_enabled and self.cfg.public_immich_url),
+            "read_only": self.cfg.read_only,
+            "upload_sources": [] if self.cfg.read_only else ["data_base64", "url (public https only)", "file (ChatGPT file param)"],
+            "delete_behavior": "disabled" if self.cfg.read_only else "moves to Immich trash; recovery follows Immich retention settings",
+            "share_links_enabled": bool(not self.cfg.read_only and self.cfg.share_links_enabled and self.cfg.public_immich_url),
         }
 
     async def list_albums(self, name_contains: str | None, page: int, page_size: int) -> dict:
         page, size = _page(page, page_size)
+        await self.policy.visible_asset_ids()
         albums = await self.policy.visible_albums()
         if name_contains:
             albums = [a for a in albums if name_contains.lower() in a["albumName"].lower()]
         chunk = albums[(page - 1) * size: page * size]
-        return {"albums": [_album_summary(a) for a in chunk], "total": len(albums), "page": page,
+        return {"albums": [await self._visible_album_summary(a) for a in chunk], "total": len(albums), "page": page,
                 "next_page": page + 1 if page * size < len(albums) else None}
+
+    async def _visible_album_summary(self, album: dict) -> dict:
+        count = await self.policy.album_asset_count(album["id"])
+        # Upstream album dates include excluded members; suppress those aggregates.
+        return _album_summary({**album, "assetCount": count, "startDate": None, "endDate": None})
 
     async def get_album(self, album_id: str, page: int, page_size: int) -> dict:
         page, size = _page(page, page_size)
         a = await self.policy.album(album_id)
-        r = await self.immich.search_metadata({"albumIds": [album_id], "page": page, "size": size,
-                                               "order": "asc", "withExif": True})
         visible = await self.policy.visible_asset_ids()
-        return {"album": _album_summary(a), "assets": [_asset_summary(x) for x in r["items"] if x["id"] in visible],
-                "page": page,
-                "next_page": int(r["nextPage"]) if r.get("nextPage") else None}
+        # Count and page share the same live stream; retain only the requested range.
+        selected, count, ipage, cursor = [], 0, 1, None
+        structured = tuple(int(p) for p in (await self.immich.version()).split(".")[:2]) >= (3, 2)
+        start, stop = (page - 1) * size, page * size
+        while True:
+            if structured:
+                body = {"filter": {"albumIds": {"any": [album_id]}, "trashedAt": {"eq": None}},
+                        "size": 1000, "withExif": True, "orderBy": {"field": "fileCreatedAt", "direction": "asc"}}
+                if cursor:
+                    body["cursor"] = cursor
+            else:
+                body = {"albumIds": [album_id], "page": ipage, "size": 1000, "order": "asc", "withExif": True}
+            result = await self.immich.search_metadata(body)
+            for row in result["items"]:
+                if row["id"] in visible:
+                    if start <= count < stop:
+                        selected.append(_asset_summary(row))
+                    count += 1
+            cursor = result.get("nextCursor") if structured else None
+            if structured:
+                if not cursor:
+                    break
+            elif result.get("nextPage"):
+                ipage = int(result["nextPage"])
+            else:
+                break
+        summary = _album_summary({**a, "assetCount": count, "startDate": None, "endDate": None})
+        return {"album": summary, "assets": selected, "page": page,
+                "next_page": page + 1 if count > stop else None}
 
     async def search_assets(self, *, query, filename, description, asset_type, taken_after, taken_before,
+                            album_id, is_favorite, page, page_size, person_ids=None, tag_ids=None) -> dict:
+        page, size = _page(page, page_size)
+        if album_id is not None:
+            self.policy._validate_id(album_id)
+        version = tuple(int(p) for p in (await self.immich.version()).split(".")[:2])
+        if version < (3, 2):
+            if self.cfg.read_only:
+                raise ToolFailure("not_configured", "READ_ONLY search requires Immich >=3.2")
+            return await self._legacy_search_assets(query=query, filename=filename, description=description,
+                asset_type=asset_type, taken_after=taken_after, taken_before=taken_before, album_id=album_id,
+                is_favorite=is_favorite, page=page, page_size=page_size, person_ids=person_ids, tag_ids=tag_ids)
+        visible = await self.policy.visible_asset_ids()
+        selection = await self.policy.search_filter(album_id)
+        if selection is None:
+            return {"assets": [], "page": page, "next_page": None, "truncated_scan": False}
+        selection["trashedAt"] = {"eq": None}
+        if asset_type:
+            selection["type"] = {"eq": asset_type}
+        if taken_after or taken_before:
+            selection["takenAt"] = {}
+            if taken_after:
+                selection["takenAt"]["gte"] = taken_after
+            if taken_before:
+                selection["takenAt"]["lt"] = taken_before
+        if is_favorite is not None:
+            selection["isFavorite"] = {"eq": is_favorite}
+        if person_ids:
+            selection["personIds"] = {"all": list(person_ids)}
+        if tag_ids:
+            selection["tagIds"] = {"all": list(tag_ids)}
+        if filename:
+            selection["originalFileName"] = {"like": self._literal_pattern(filename)}
+        if description:
+            selection["description"] = {"like": self._literal_pattern(description)}
+        # Immich >=3.2 structured filters are mutually exclusive with flat fields/page.
+        # One bounded top-result request preserves native ranking across the album union.
+        limit = min(1000, max(1, self.cfg.search_scan_limit))
+        body = {"filter": selection, "withExif": True, "size": min(1000, limit + 1)}
+        search = self.immich.search_smart if query else self.immich.search_metadata
+        if query:
+            body["query"] = query
+        r = await search(body)
+        hits = [x for x in r["items"][:limit] if x["id"] in visible]
+        return {"assets": [_asset_summary(x) for x in hits[(page - 1) * size:page * size]], "page": page,
+                "next_page": page + 1 if len(hits) > page * size else None,
+                "truncated_scan": bool(len(r["items"]) > limit or (limit == 1000 and len(r["items"]) == limit)
+                                       or r.get("nextPage") or r.get("nextCursor") or r.get("total", 0) > len(r["items"]))}
+
+    @staticmethod
+    def _literal_pattern(value: str) -> str:
+        # Escape after the punctuation substitutions in PostgreSQL's default unaccent rules.
+        # Immich adds surrounding wildcards itself. A custom unaccent dictionary is not supported.
+        value = value.translate(str.maketrans({'＿':'_', '％':'%', '﹪':'%', '＼':'\\', '﹨':'\\', '∖':'\\'}))
+        return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+    async def _legacy_search_assets(self, *, query, filename, description, asset_type, taken_after, taken_before,
                             album_id, is_favorite, page, page_size, person_ids=None, tag_ids=None) -> dict:
         page, size = _page(page, page_size)
         body: dict = {"withExif": True}
@@ -185,6 +285,7 @@ class Service:
             size = "thumbnail"
         return data, mime, {"asset_id": asset_id, "size": size, "mime_type": mime, "bytes": len(data)}
 
+    @requires_write
     async def get_duplicates(self, page: int, page_size: int) -> dict:
         page, size = _page(page, page_size)
         visible = await self.policy.visible_asset_ids()
@@ -210,6 +311,7 @@ class Service:
             raise ToolFailure("not_found", f"no visible album named {album_name!r}")
         return (await self.create_album(album_name, ""))["album_raw"]
 
+    @requires_write
     async def create_album(self, name: str, description: str) -> dict:
         name = name.strip()
         if not self.cfg.album_allowed(name):
@@ -223,6 +325,7 @@ class Service:
         self.policy.invalidate()
         return {"album": _album_summary(a), "created": True, "album_raw": a}
 
+    @requires_write
     async def update_album(self, album_id: str, new_name: str | None, description: str | None) -> dict:
         if new_name is None and description is None:
             raise ToolFailure("bad_request", "give new_name and/or description")
@@ -246,6 +349,7 @@ class Service:
         self.policy.invalidate()
         return {"album": _album_summary({**a, **updated}), "old_name": a["albumName"]}
 
+    @requires_write
     async def add_assets_to_album(self, album_id: str, asset_ids: list[str]) -> dict:
         a = await self.policy.album(album_id)
         await self.policy.require_assets(asset_ids)   # never pull a hidden asset into a visible album
@@ -256,6 +360,7 @@ class Service:
             {"asset_id": r["id"], "status": "added" if r.get("success") else ("already_in_album" if r.get("error") == "duplicate" else "failed"),
              "error": None if r.get("success") or r.get("error") == "duplicate" else r.get("error")} for r in res]}
 
+    @requires_write
     async def remove_assets_from_album(self, album_id: str, asset_ids: list[str], confirm: bool) -> dict:
         if confirm is not True:
             raise ToolFailure("confirmation_required", "set confirm=true to remove assets from the album (originals are kept)")
@@ -288,6 +393,7 @@ class Service:
                     seen.add(a["id"]); out.append(a)
         return out
 
+    @requires_write
     async def file_event_pictures(self, *, title: str, start: str, end: str, apply: bool,
                                   timezone_name: str | None, pad_minutes: int | None,
                                   album_id: str | None = None, new_album: bool = False) -> dict:
@@ -396,6 +502,7 @@ class Service:
         return out
 
     # ------------------------------------------------------------------ asset changes
+    @requires_write
     async def set_caption(self, asset_ids: list[str], caption: str, mode: str) -> dict:
         """Edit only the caption part of each description; a generation-info section after GEN_INFO_SEPARATOR
         (written by the semantic captioner for AI-generated images) is kept byte-for-byte."""
@@ -416,6 +523,7 @@ class Service:
         audit("set_caption", asset_ids=asset_ids, mode=mode, chars=len(caption))
         return {"results": results}
 
+    @requires_write
     async def update_asset_metadata(self, asset_ids: list[str], description, is_favorite, rating, taken_at) -> dict:
         await self.policy.require_assets(asset_ids)
         fields = {k: v for k, v in {"isFavorite": is_favorite, "rating": rating,
@@ -430,6 +538,7 @@ class Service:
         audit("update_asset_metadata", asset_ids=asset_ids, fields=names)
         return {"updated": asset_ids, "fields": names}
 
+    @requires_write
     async def delete_assets(self, asset_ids: list[str], confirm: bool) -> dict:
         if confirm is not True:
             raise ToolFailure("confirmation_required", "set confirm=true to move these assets to the Immich trash")
@@ -452,6 +561,7 @@ class Service:
         return {"people": [{"id": p["id"], "name": p["name"], "photo_count": p.get("photo_count", 0)} for p in chunk],
                 "total": len(people), "page": page, "next_page": page + 1 if page * size < len(people) else None}
 
+    @requires_write
     async def name_person(self, person_id: str, name: str) -> dict:
         before = await self.policy.require_person(person_id)
         name = name.strip()
@@ -463,6 +573,7 @@ class Service:
         return {"id": person_id, "name": name, "old_name": before["name"]}
 
     # ------------------------------------------------------------------ archive
+    @requires_write
     async def set_archived(self, asset_ids: list[str], archived: bool) -> dict:
         await self.policy.require_assets(asset_ids)
         changed, unchanged, skipped = [], [], []
@@ -481,6 +592,7 @@ class Service:
         return {"archived": archived, "changed": changed, "unchanged": unchanged, "skipped": skipped}
 
     # ------------------------------------------------------------------ batch upload
+    @requires_write
     async def upload_assets(self, *, album_id, album_name, files, urls, images, taken_at) -> dict:
         items = [("file", f) for f in files or []] + [("url", u) for u in urls or []] + [("base64", i) for i in images or []]
         if not items:
@@ -522,6 +634,7 @@ class Service:
             shutil.rmtree(self._chunk_dir(sid), ignore_errors=True)
             self.ledger.drop_chunk_session(sid)
 
+    @requires_write
     async def begin_upload(self, *, filename, total_bytes, mime_type, sha256, album_id, album_name, taken_at,
                            description) -> dict:
         import uuid
@@ -552,6 +665,7 @@ class Service:
         files = sorted(self._chunk_dir(session_id).glob("*.part"))
         return sum(f.stat().st_size for f in files), [int(f.stem) for f in files]
 
+    @requires_write
     async def upload_chunk(self, upload_session: str, index: int, data_base64: str) -> dict:
         row = self._session(upload_session)
         if index < 0 or index > 100000:
@@ -573,6 +687,7 @@ class Service:
         return {"upload_session": upload_session, "index": index, "chunk_bytes": len(data),
                 "received_bytes": got, "total_bytes": row["total_bytes"], "chunks_received": idx}
 
+    @requires_write
     async def finish_upload(self, upload_session: str) -> dict:
         import shutil
         row = self._session(upload_session)
@@ -592,6 +707,7 @@ class Service:
         return result
 
     # ------------------------------------------------------------------ share links
+    @requires_write
     async def create_share_link(self, asset_ids: list[str], expires_in_hours: int, allow_download: bool,
                                 description: str | None, confirm: bool) -> dict:
         if not self.cfg.share_links_enabled:
@@ -612,6 +728,7 @@ class Service:
         return {"link_id": link["id"], "url": url, "expires_at": expires, "asset_count": len(asset_ids),
                 "allow_download": bool(allow_download), "shows_metadata": False}
 
+    @requires_write
     async def revoke_share_link(self, link_id: str) -> dict:
         row = self.ledger.share_link(link_id)
         if not row:
@@ -647,7 +764,7 @@ class Service:
                 found.append({"id": t["id"], "name": t.get("value") or t.get("name"), "visible_asset_count": n})
         found.sort(key=lambda t: (-t["visible_asset_count"], t["name"].lower()))
         return {"tags": found[(page - 1) * size: page * size], "total": len(found), "page": page,
-                "next_page": page + 1 if page * size < len(found) else None, "scanned_candidates": len(candidates)}
+                "next_page": page + 1 if page * size < len(found) else None, "scanned_candidates": len(found)}
 
     async def _tag_id(self, name: str, create: bool) -> str | None:
         name = name.strip()
@@ -661,6 +778,7 @@ class Service:
         audit("create_tag", tag_id=t["id"], name=name)
         return t["id"]
 
+    @requires_write
     async def tag_assets(self, asset_ids: list[str], tags: list[str]) -> dict:
         await self.policy.require_assets(asset_ids)
         out = []
@@ -672,6 +790,7 @@ class Service:
         audit("tag_assets", asset_ids=asset_ids, tags=tags)
         return {"results": out}
 
+    @requires_write
     async def untag_assets(self, asset_ids: list[str], tags: list[str]) -> dict:
         await self.policy.require_assets(asset_ids)
         out = []
@@ -744,6 +863,7 @@ class Service:
                 "filename": media.filename, "mime_type": media.mime, "bytes": len(media.data),
                 "album": {"id": album["id"], "name": album["albumName"], "status": album_status, "error": album_error}}
 
+    @requires_write
     async def upload_asset(self, *, album_id, album_name, data_base64, url, file, filename, mime_type,
                            taken_at, description) -> dict:
         album = await self._resolve_album(album_id, album_name, create=True)
@@ -751,6 +871,7 @@ class Service:
                                              mime_type=mime_type)
         return await self.store(media, source, album, taken_at=taken_at, description=description)
 
+    @requires_write
     async def get_upload_status(self, upload_id: str | None, sha256: str | None) -> dict:
         if not upload_id and not sha256:
             raise ToolFailure("bad_request", "give upload_id or sha256")

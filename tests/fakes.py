@@ -104,6 +104,54 @@ class FakeImmich:
             return httpx.Response(200, json=res)
         if path in ("/search/metadata", "/search/smart"):
             items = [a for i, a in self.assets.items() if i not in self.trashed]
+            if "filter" not in body and body.get("withExif") and getattr(self, "legacy_exif_inner_join", False):
+                items = [a for a in items if a.get("exifInfo") is not None]
+            if "filter" in body and getattr(self, "structured_includes_trash", False):
+                items = list(self.assets.values())
+            if "filter" in body and getattr(self, "ignore_structured", False):
+                body = {k: v for k, v in body.items() if k != "filter"}
+            if "filter" in body:
+                # Immich >=3.2 rejects mixing structured filters with deprecated flat fields.
+                legacy = {"page", "albumIds", "isNotInAlbum", "type", "isFavorite", "takenAfter", "takenBefore",
+                          "personIds", "tagIds", "originalFileName", "description"}
+                if legacy.intersection(body):
+                    return httpx.Response(400, json={"message": "mixed filter shapes"})
+
+                def matches(a, f):
+                    aid = a["id"]
+                    if f.get("trashedAt") == {"eq": None} and aid in self.trashed: return False
+                    membership = {album for album, ids in self.members.items() if aid in ids}
+                    albums = f.get("albumIds", {})
+                    if "any" in albums and not membership.intersection(albums["any"]): return False
+                    if "none" in albums and membership.intersection(albums["none"]): return False
+                    if "hasAlbums" in f and bool(membership) != f["hasAlbums"]["eq"]: return False
+                    if "or" in f and not any(matches(a, branch) for branch in f["or"]): return False
+                    for field in ("type", "isFavorite"):
+                        if field in f and a.get(field) != f[field]["eq"]: return False
+                    date = f.get("takenAt", {})
+                    if "gte" in date and a["fileCreatedAt"] < date["gte"]: return False
+                    if "lt" in date and a["fileCreatedAt"] >= date["lt"]: return False
+                    for field in ("originalFileName", "description"):
+                        if field in f:
+                            value = a.get(field, "") if field != "description" else a.get("exifInfo", {}).get(field, "")
+                            # Default PostgreSQL unaccent maps these punctuation characters.
+                            unaccent = str.maketrans({'＿':'_', '％':'%', '﹪':'%', '＼':'\\', '﹨':'\\', '∖':'\\'})
+                            pattern = f[field]["like"].translate(unaccent)
+                            value = value.translate(unaccent)
+                            regex = ""
+                            escaped = False
+                            for ch in pattern:
+                                if escaped: regex += re.escape(ch); escaped = False
+                                elif ch == "\\": escaped = True
+                                elif ch == "%": regex += ".*"
+                                elif ch == "_": regex += "."
+                                else: regex += re.escape(ch)
+                            if not re.search(regex, value, re.I): return False
+                    if "personIds" in f and not set(f["personIds"]["all"]).issubset({p["id"] for p in a["people"]}): return False
+                    if "tagIds" in f and not all(aid in self.asset_tags.get(t, set()) for t in f["tagIds"]["all"]): return False
+                    return True
+
+                items = [a for a in items if matches(a, body["filter"])]
             for aid in body.get("albumIds", []):
                 items = [a for a in items if a["id"] in self.members[aid]]
             if body.get("originalFileName"):
@@ -122,8 +170,18 @@ class FakeImmich:
                 items = [a for a in items if a["id"] in self.asset_tags.get(tid, set())]
             if not body.get("withPeople"):
                 items = [{**a, "people": []} for a in items]
-            size, page = body.get("size", 100), body.get("page", 1)
+            if path == "/search/metadata" and "filter" in body:
+                order = body.get("orderBy", {"field": "fileCreatedAt", "direction": "desc"})
+                items.sort(key=lambda a: a[order.get("field", "fileCreatedAt")],
+                           reverse=order.get("direction", "desc") == "desc")
+            size, page = body.get("size", 100), int(body.get("cursor", body.get("page", 1)))
             chunk = items[(page - 1) * size: page * size]
+            if path == "/search/metadata" and "filter" in body:
+                return httpx.Response(200, json={"assets": {"items": chunk, "total": len(items), "count": len(chunk),
+                      "nextCursor": str(page + 1) if page * size < len(items) else None, "nextPage": None}})
+            if path == "/search/smart" and "filter" in body and getattr(self, "smart_no_paging", False):
+                return httpx.Response(200, json={"assets": {"items": chunk, "total": len(chunk), "count": len(chunk),
+                                                           "nextPage": None, "nextCursor": None}})
             return httpx.Response(200, json={"assets": {"items": chunk, "total": len(items), "count": len(chunk),
                                                         "nextPage": str(page + 1) if page * size < len(items) else None}})
         mm = re.fullmatch(r"/assets/([^/]+)", path)
