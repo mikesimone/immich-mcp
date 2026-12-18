@@ -100,11 +100,11 @@ class Immich:
         return await self.request("GET", "/duplicates")
 
     # ---- writes
-    async def upload(self, data: bytes, filename: str, mime: str, *, device_asset_id: str,
+    async def upload(self, data: bytes, filename: str, mime: str, *,
                      created_at: str, sha1_hex: str) -> dict:
         files = {"assetData": (filename, data, mime)}
-        form = {"deviceAssetId": device_asset_id, "deviceId": "immich-mcp",
-                "fileCreatedAt": created_at, "fileModifiedAt": created_at, "filename": filename}
+        # Immich 4.0 removed deviceAssetId/deviceId (immich-app/immich#33871); don't send them.
+        form = {"fileCreatedAt": created_at, "fileModifiedAt": created_at, "filename": filename}
         # x-immich-checksum lets Immich answer "duplicate" without storing the bytes again,
         # which also makes a retried upload safe.
         return await self.request("POST", "/assets", data=form, files=files,

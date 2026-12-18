@@ -714,7 +714,7 @@ class Service:
         else:
             self.ledger.begin(uid, sha256, sha1, media.filename, media.mime, len(media.data), source)
             try:
-                r = await self.immich.upload(media.data, media.filename, media.mime, device_asset_id=uid,
+                r = await self.immich.upload(media.data, media.filename, media.mime,
                                              created_at=when, sha1_hex=sha1)
             except ImmichError as e:
                 self.ledger.finish(uid, "failed", error=e.message)
