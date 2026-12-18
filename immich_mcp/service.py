@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 
 from .auth import principal
 from .config import Config
-from .immich import Immich, ImmichError
+from .immich import NOT_TRASHED, Immich, ImmichError
 from .ingest import IngestError, Media, check_media, fetch_url, from_base64
 from .ledger import Ledger, upload_id_for
 from .policy import Denied, Policy
@@ -109,53 +109,54 @@ class Service:
     async def get_album(self, album_id: str, page: int, page_size: int) -> dict:
         page, size = _page(page, page_size)
         a = await self.policy.album(album_id)
-        r = await self.immich.search_metadata({"albumIds": [album_id], "page": page, "size": size,
-                                               "order": "asc", "withExif": True})
+        body = {"filter": {"albumIds": {"all": [album_id]}, **NOT_TRASHED},
+                "orderBy": {"field": "fileCreatedAt", "direction": "asc"}, "withExif": True}
+        # Immich 4.0 pages by cursor, so walk to the requested page (one extra item says whether there is a next).
+        want_from, want_to, items = (page - 1) * size, page * size, []
+        async for x in self.immich.iter_search(body, size=min(1000, want_to + 1)):
+            items.append(x)
+            if len(items) > want_to:
+                break
         visible = await self.policy.visible_asset_ids()
-        return {"album": _album_summary(a), "assets": [_asset_summary(x) for x in r["items"] if x["id"] in visible],
+        return {"album": _album_summary(a),
+                "assets": [_asset_summary(x) for x in items[want_from:want_to] if x["id"] in visible],
                 "page": page,
-                "next_page": int(r["nextPage"]) if r.get("nextPage") else None}
+                "next_page": page + 1 if len(items) > want_to else None}
 
     async def search_assets(self, *, query, filename, description, asset_type, taken_after, taken_before,
                             album_id, is_favorite, page, page_size, person_ids=None, tag_ids=None) -> dict:
         page, size = _page(page, page_size)
-        body: dict = {"withExif": True}
+        flt: dict = dict(NOT_TRASHED)
         if asset_type:
-            body["type"] = asset_type
-        if taken_after:
-            body["takenAfter"] = taken_after
-        if taken_before:
-            body["takenBefore"] = taken_before
+            flt["type"] = {"eq": asset_type}
+        taken = {**({"gte": taken_after} if taken_after else {}), **({"lte": taken_before} if taken_before else {})}
+        if taken:
+            flt["takenAt"] = taken
         if is_favorite is not None:
-            body["isFavorite"] = is_favorite
+            flt["isFavorite"] = {"eq": is_favorite}
         if album_id:
             await self.policy.album(album_id)
-            body["albumIds"] = [album_id]
+            flt["albumIds"] = {"all": [album_id]}
         if person_ids:
-            body["personIds"] = list(person_ids)       # Immich: the asset must show ALL of these people
+            flt["personIds"] = {"all": list(person_ids)}       # the asset must show ALL of these people
         if tag_ids:
-            body["tagIds"] = list(tag_ids)
-        if not query:
-            if filename:
-                body["originalFileName"] = filename
-            if description:
-                body["description"] = description
-        search = self.immich.search_smart if query else self.immich.search_metadata
-        if query:
-            body["query"] = query
+            flt["tagIds"] = {"all": list(tag_ids)}
+        # Both are substring matches; Immich 4.0's filter applies them to smart search too.
+        if filename:
+            flt["originalFileName"] = {"like": filename}
+        if description:
+            flt["description"] = {"like": description}
+        body: dict = {"filter": flt, "withExif": True, **({"query": query} if query else {})}
         visible = await self.policy.visible_asset_ids()     # always: an allowed album can hold excluded assets
         want_from, want_to = (page - 1) * size, page * size
-        hits, scanned, ipage, more = [], 0, 1, True
-        while more and len(hits) < want_to + 1 and scanned < self.cfg.search_scan_limit:
-            r = await search({**body, "page": ipage, "size": 100})
-            items = r["items"]
-            scanned += len(items)
-            if query and (filename or description):   # smart search can't combine these server-side
-                items = [x for x in items if (not filename or filename.lower() in (x.get("originalFileName") or "").lower())
-                         and (not description or description.lower() in ((x.get("exifInfo") or {}).get("description") or "").lower())]
-            hits += [x for x in items if visible is None or x["id"] in visible]
-            more = bool(r.get("nextPage"))
-            ipage += 1
+        hits, scanned, more = [], 0, False
+        async for x in self.immich.iter_search(body, smart=bool(query), size=100):
+            if len(hits) > want_to or scanned >= self.cfg.search_scan_limit:
+                more = True
+                break
+            scanned += 1
+            if visible is None or x["id"] in visible:
+                hits.append(x)
         return {"assets": [_asset_summary(x) for x in hits[want_from:want_to]], "page": page,
                 "next_page": page + 1 if len(hits) > want_to else None,
                 "truncated_scan": more and scanned >= self.cfg.search_scan_limit}
@@ -268,24 +269,17 @@ class Service:
              "error": None if r.get("success") else r.get("error")} for r in res]}
 
     # ------------------------------------------------------------------ event albums
-    async def _scan(self, body: dict) -> list[dict]:
-        out, page = [], 1
-        while page:
-            r = await self.immich.search_metadata({**body, "size": 1000, "page": page})
-            out += r["items"]
-            page = int(r["nextPage"]) if r.get("nextPage") else 0
-        return out
-
     async def _event_assets(self, after: datetime, before: datetime, album_id: str | None = None) -> list[dict]:
+        flt = {"takenAt": {"gte": after.isoformat().replace("+00:00", "Z"),
+                           "lte": before.isoformat().replace("+00:00", "Z")},
+               "visibility": {"in": ["timeline", "archive"]},     # never hidden (live-photo motion parts) or locked
+               **NOT_TRASHED}
+        if album_id:
+            flt["albumIds"] = {"all": [album_id]}
         seen, out = set(), []
-        for vis in ("timeline", "archive"):          # never hidden (live-photo motion parts) or locked
-            body = {"takenAfter": after.isoformat().replace("+00:00", "Z"),
-                    "takenBefore": before.isoformat().replace("+00:00", "Z"), "visibility": vis, "withExif": True}
-            if album_id:
-                body["albumIds"] = [album_id]
-            for a in await self._scan(body):
-                if a["id"] not in seen and not a.get("isTrashed"):
-                    seen.add(a["id"]); out.append(a)
+        async for a in self.immich.iter_search({"filter": flt, "withExif": True}):
+            if a["id"] not in seen:
+                seen.add(a["id"]); out.append(a)
         return out
 
     async def file_event_pictures(self, *, title: str, start: str, end: str, apply: bool,
@@ -641,7 +635,7 @@ class Service:
         candidates = [t for t in await self._all_tags() if needle in (t.get("value") or "").lower()][:200]
         found = []
         for t in candidates:      # only tags that are on at least one visible asset (tag names can be revealing)
-            r = await self.immich.search_metadata({"tagIds": [t["id"]], "size": 200})
+            r = await self.immich.search_metadata({"filter": {"tagIds": {"all": [t["id"]]}, **NOT_TRASHED}, "size": 200})
             n = sum(1 for x in r["items"] if x["id"] in visible)
             if n:
                 found.append({"id": t["id"], "name": t.get("value") or t.get("name"), "visible_asset_count": n})

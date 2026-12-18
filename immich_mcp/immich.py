@@ -8,6 +8,9 @@ from typing import Any
 
 import httpx
 
+# Immich 4.0 search filters do not drop trashed assets by default (the deprecated shape did).
+NOT_TRASHED = {"trashedAt": {"eq": None}}
+
 log = logging.getLogger("immich_mcp.immich")
 
 RETRY_STATUS = {429, 500, 502, 503, 504}
@@ -86,11 +89,28 @@ class Immich:
     async def asset(self, asset_id: str) -> dict:
         return await self.request("GET", f"/assets/{asset_id}")
 
+    # Search uses Immich 4.0's request shape: a `filter` object plus `cursor` paging (`assets.nextCursor`).
+    # The old top-level fields (albumIds, takenAfter, visibility, page, ...) are deprecated, and the server
+    # rejects a request that mixes them with filter/cursor. Unlike the old shape, `filter` does NOT drop
+    # trashed assets by default: callers add NOT_TRASHED.
     async def search_metadata(self, body: dict) -> dict:
         return (await self.request("POST", "/search/metadata", json=body))["assets"]
 
     async def search_smart(self, body: dict) -> dict:
         return (await self.request("POST", "/search/smart", json=body))["assets"]
+
+    async def iter_search(self, body: dict, *, smart: bool = False, size: int = 1000):
+        """Yield every asset matching `body` (4.0 shape), following nextCursor."""
+        search = self.search_smart if smart else self.search_metadata
+        cursor = None
+        while True:
+            r = await search({**body, "size": size, **({"cursor": cursor} if cursor else {})})
+            for x in r["items"]:
+                yield x
+            cursor = r.get("nextCursor")
+            if not cursor:
+                return
+
 
     async def thumbnail(self, asset_id: str, size: str) -> tuple[bytes, str]:
         r = await self.request("GET", f"/assets/{asset_id}/thumbnail", params={"size": size}, raw=True)
@@ -123,10 +143,10 @@ class Immich:
         return await self.request("DELETE", f"/albums/{album_id}/assets", json={"ids": ids})
 
     async def update_assets(self, ids: list[str], fields: dict) -> None:
-        await self.request("PUT", "/assets", json={"ids": ids, **fields})
+        await self.request("PATCH", "/assets", json={"ids": ids, **fields})
 
     async def update_person(self, person_id: str, fields: dict) -> dict:
-        return await self.request("PUT", f"/people/{person_id}", json=fields)
+        return await self.request("PATCH", f"/people/{person_id}", json=fields)
 
     async def tags(self) -> list[dict]:
         return await self.request("GET", "/tags")

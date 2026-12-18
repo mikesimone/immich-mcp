@@ -103,29 +103,50 @@ class FakeImmich:
                     res.append({"id": i, "success": ok, **({} if ok else {"error": "not_found"})})
             return httpx.Response(200, json=res)
         if path in ("/search/metadata", "/search/smart"):
-            items = [a for i, a in self.assets.items() if i not in self.trashed]
-            for aid in body.get("albumIds", []):
+            # Immich 4.0 request shape only: filter + orderBy + cursor. Any deprecated top-level field is a 400,
+            # as is an unknown filter key, like the real server (strict SearchFilter).
+            legacy = set(body) - {"filter", "orderBy", "cursor", "size", "withExif", "withPeople", "withStacked",
+                                  "query", "queryAssetId", "language"}
+            f = body.get("filter", {})
+            known = {"albumIds", "personIds", "tagIds", "originalFileName", "description", "visibility", "takenAt",
+                     "hasAlbums", "type", "isFavorite", "trashedAt"}
+            if legacy or set(f) - known:
+                return httpx.Response(400, json={"message": f"bad search fields {sorted(legacy | (set(f) - known))}"})
+            items = list(self.assets.values())
+            if f.get("trashedAt") == {"eq": None}:
+                items = [a for a in items if a["id"] not in self.trashed]
+            for aid in f.get("albumIds", {}).get("all", []):
                 items = [a for a in items if a["id"] in self.members[aid]]
-            if body.get("originalFileName"):
-                items = [a for a in items if body["originalFileName"].lower() in a["originalFileName"].lower()]
-            if body.get("visibility"):
-                items = [a for a in items if a.get("visibility") == body["visibility"]]
-            if body.get("takenAfter"):
-                items = [a for a in items if a["fileCreatedAt"] >= body["takenAfter"]]
-            if body.get("takenBefore"):
-                items = [a for a in items if a["fileCreatedAt"] < body["takenBefore"]]
-            if body.get("isNotInAlbum"):
+            if f.get("originalFileName"):
+                items = [a for a in items if f["originalFileName"]["like"].lower() in a["originalFileName"].lower()]
+            if f.get("description"):
+                items = [a for a in items
+                         if f["description"]["like"].lower() in ((a.get("exifInfo") or {}).get("description") or "").lower()]
+            vis = f.get("visibility")
+            if vis:
+                items = [a for a in items if a.get("visibility") in (vis.get("in") or [vis.get("eq")])]
+            if f.get("type"):
+                items = [a for a in items if a.get("type") == f["type"]["eq"]]
+            if f.get("isFavorite"):
+                items = [a for a in items if bool(a.get("isFavorite")) == f["isFavorite"]["eq"]]
+            t = f.get("takenAt", {})
+            if t.get("gte"):
+                items = [a for a in items if a["fileCreatedAt"] >= t["gte"]]
+            if t.get("lte"):
+                items = [a for a in items if a["fileCreatedAt"] <= t["lte"]]
+            if f.get("hasAlbums") == {"eq": False}:
                 items = [a for a in items if not any(a["id"] in m for m in self.members.values())]
-            for pid in body.get("personIds", []):
+            for pid in f.get("personIds", {}).get("all", []):
                 items = [a for a in items if any(p["id"] == pid for p in a["people"])]
-            for tid in body.get("tagIds", []):
+            for tid in f.get("tagIds", {}).get("all", []):
                 items = [a for a in items if a["id"] in self.asset_tags.get(tid, set())]
             if not body.get("withPeople"):
                 items = [{**a, "people": []} for a in items]
-            size, page = body.get("size", 100), body.get("page", 1)
-            chunk = items[(page - 1) * size: page * size]
-            return httpx.Response(200, json={"assets": {"items": chunk, "total": len(items), "count": len(chunk),
-                                                        "nextPage": str(page + 1) if page * size < len(items) else None}})
+            size, start = body.get("size", 100), int(body.get("cursor") or 0)
+            chunk = items[start:start + size]
+            nxt = str(start + size) if start + size < len(items) else None
+            return httpx.Response(200, json={"assets": {"items": chunk, "count": len(chunk), "nextPage": None,
+                                                        "nextCursor": nxt}})
         mm = re.fullmatch(r"/assets/([^/]+)", path)
         if mm and m == "GET":
             a = self.assets.get(mm.group(1))
@@ -140,7 +161,7 @@ class FakeImmich:
             i = self.add_asset(name="upload")
             self.by_sha1[sha1] = i
             return httpx.Response(201, json={"id": i, "status": "created"})
-        if path == "/assets" and m == "PUT":
+        if path == "/assets" and m == "PATCH":
             for i in body["ids"]:
                 if "description" in body:
                     self.assets[i]["exifInfo"]["description"] = body["description"]
@@ -151,7 +172,7 @@ class FakeImmich:
                     self.assets[i]["visibility"] = body["visibility"]
             return httpx.Response(204)
         mm = re.fullmatch(r"/people/([^/]+)", path)
-        if mm and m == "PUT":
+        if mm and m == "PATCH":
             self.people[mm.group(1)]["name"] = body["name"]
             return httpx.Response(200, json=self.people[mm.group(1)])
         if path == "/tags" and m == "GET":

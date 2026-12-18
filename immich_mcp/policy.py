@@ -10,7 +10,7 @@ import asyncio
 import time
 
 from .config import Config
-from .immich import Immich, ImmichError
+from .immich import NOT_TRASHED, Immich, ImmichError
 
 
 class Denied(Exception):
@@ -46,26 +46,23 @@ class Policy:
                 rows: dict[str, list] = {}          # asset id -> its people
                 excluded: set[str] = set()
 
-                async def scan(body: dict, into_ids: bool):
-                    page = 1
-                    while page:
-                        r = await self.immich.search_metadata({**body, "size": 1000, "page": page, "withPeople": True})
-                        for x in r["items"]:
-                            if into_ids:
-                                ids.add(x["id"])
-                                rows[x["id"]] = x.get("people") or []
-                            else:
-                                excluded.add(x["id"])
-                        page = int(r["nextPage"]) if r.get("nextPage") else 0
+                async def scan(flt: dict, into_ids: bool):
+                    body = {"filter": {**flt, **NOT_TRASHED}, "withPeople": True}
+                    async for x in self.immich.iter_search(body):
+                        if into_ids:
+                            ids.add(x["id"])
+                            rows[x["id"]] = x.get("people") or []
+                        else:
+                            excluded.add(x["id"])
 
                 for a in await self.visible_albums():
-                    await scan({"albumIds": [a["id"]]}, True)
+                    await scan({"albumIds": {"all": [a["id"]]}}, True)
                 if self.cfg.include_assets_without_album:
-                    await scan({"isNotInAlbum": True}, True)
+                    await scan({"hasAlbums": {"eq": False}}, True)
                 if self.cfg.excluded_album_prefixes:      # deny wins: drop anything that is also in an excluded album
                     for a in await self.immich.albums():
                         if self.cfg.album_excluded(a["albumName"]):
-                            await scan({"albumIds": [a["id"]]}, False)
+                            await scan({"albumIds": {"all": [a["id"]]}}, False)
                 ids -= excluded
                 people: dict[str, dict] = {}
                 for aid in ids:
